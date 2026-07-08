@@ -1,0 +1,15 @@
+auto-paper-review-2026
+======================
+
+This project is built on DeepSeek-OCR (https://github.com/deepseek-ai/DeepSeek-OCR)
+and includes a vendored copy of its source under DeepSeek-OCR-master/
+(DeepSeek-OCR-vllm and DeepSeek-OCR-hf backends), largely unmodified from upstream.
+
+DeepSeek-OCR is distributed under the MIT License, Copyright (c) 2025 DeepSeek.
+The full license text is retained in LICENSE at the repository root, and the
+original DeepSeek-OCR documentation is preserved at DeepSeek-OCR-master/README.md.
+
+Citation:
+  Wei, Haoran and Sun, Yaofeng and Li, Yukun.
+  "DeepSeek-OCR: Contexts Optical Compression."
+  arXiv preprint arXiv:2510.18234, 2025.
