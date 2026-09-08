@@ -4,11 +4,22 @@ Stage 9a: Generate a comprehensive ICLR-style peer review.
 from __future__ import annotations
 
 import json
+import logging
+import os
 from typing import TypedDict
 
 from review_pipeline.clients import LLMVendor, get_tool_call
 from review_pipeline.summarizer import PaperSummary
 from review_pipeline.tools import REVIEW_TOOL as _REVIEW_TOOL
+
+logger = logging.getLogger(__name__)
+
+# Opt-in: let the reviewer READ the paper with tools (locate passages, verify quotes)
+# instead of receiving one flat blob and answering in a single shot. Off by default —
+# it costs extra round trips, and the single-shot path is what current results were
+# produced with.
+_TOOL_RAG = os.getenv("REVIEW_TOOL_RAG", "0") == "1"
+_TOOL_TOPK = max(1, int(os.getenv("REVIEW_TOOL_TOPK", "6")))
 
 RATING_LABELS = {
     1: "Very Strong Reject: For instance, a paper with incorrect statements, improper (e.g., offensive) language, unaddressed ethical considerations, incorrect results and/or flawed methodology (e.g., training using a test set).",
@@ -95,17 +106,72 @@ def generate_review(
         f"Use the submit_review tool."
     )
 
-    response = vendor.chat(
-        system=system_content,
-        user=user_message,
-        max_tokens=4096,
-        tools=[_REVIEW_TOOL],
-    )
+    review_dict: ILCRReview | None = None
+    if _TOOL_RAG:
+        review_dict = _generate_with_tools(
+            paper_markdown, system_content, user_message, vendor,
+        )
 
-    tool_call = get_tool_call(response)
-    review_dict: ILCRReview = json.loads(tool_call.function.arguments)
+    if review_dict is None:
+        response = vendor.chat(
+            system=system_content,
+            user=user_message,
+            max_tokens=4096,
+            tools=[_REVIEW_TOOL],
+        )
+        tool_call = get_tool_call(response)
+        review_dict = json.loads(tool_call.function.arguments)
 
     return review_dict, format_review_markdown(review_dict, venue=venue, year=year)
+
+
+def _generate_with_tools(
+    paper_markdown: str, system_content: str, user_message: str, vendor: LLMVendor,
+) -> "ILCRReview | None":
+    """Run the review as a tool loop, ending on submit_review.
+
+    Returns None on any failure so the caller falls back to the single-shot path — a
+    reviewing stage must not break because the tool layer did.
+    """
+    try:
+        from review_pipeline.tools import ToolContext, retrieve
+        from review_pipeline.tools.adapters.openai_fc import run_tool_loop
+
+        ctx = ToolContext.for_stage(
+            paper_id="review", paper_md=paper_markdown, stage="review",
+        )
+        hits = retrieve(
+            "read the paper's sections and verify quoted evidence before reviewing",
+            k=_TOOL_TOPK, cluster=("structure", "quotes", "inpaper"),
+        )
+        if not hits:
+            return None
+
+        result = run_tool_loop(
+            vendor,
+            system=system_content + (
+                "\n\nYou may call tools to read specific sections, find passages and "
+                "verify quotes. Verify any passage before quoting it. When you are ready, "
+                "call submit_review."
+            ),
+            user=user_message,
+            tools=[h.tool for h in hits],
+            ctx=ctx,
+            final_tool=_REVIEW_TOOL,
+        )
+        if result.final_args:
+            logger.info(
+                "[reviewer] tool-loop review: %d iters, %d tool calls",
+                result.n_iters, len(result.calls),
+            )
+            return result.final_args  # type: ignore[return-value]
+        logger.warning(
+            "[reviewer] tool loop ended without submit_review (%s); "
+            "falling back to single-shot.", result.stop_reason,
+        )
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("[reviewer] tool loop failed (%s); falling back to single-shot.", exc)
+    return None
 
 
 def _build_related_work_context(summaries: dict[str, PaperSummary]) -> str:

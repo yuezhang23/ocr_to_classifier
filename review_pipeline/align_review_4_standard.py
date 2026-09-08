@@ -14,7 +14,6 @@ dicts that match the ``official_values`` shape expected by
 ``review_scoring._format_reviews``.
 """
 from __future__ import annotations
-
 import argparse
 import json
 import logging
@@ -23,7 +22,6 @@ import sys
 import threading
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
-
 from tqdm import tqdm
 
 sys.path.insert(0, str(Path(__file__).parent.parent))

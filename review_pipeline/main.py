@@ -457,6 +457,10 @@ def run_pipeline(
         scores = scorer.score_paper(
             paper_sections, summaries, vendor=clients.vendor("score"),
             selections=selections, cost_log_path=cost_log_path, paper_id=cache_key,
+            # paper_md + cache power the opt-in tool-RAG path (SCORE_TOOL_RAG=1): the
+            # dimension agents get paper/quote tools bound to this markdown, and their
+            # tool calls are traced into the cache. Ignored when the flag is off.
+            paper_md=paper_md, cache=cache,
         )
         cache.save("dimension_scores", scores)
         for dim in scorer.DIMENSIONS:

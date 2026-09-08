@@ -267,6 +267,62 @@ def _thinking_requested(thinking: bool, provider: str, mode: str) -> bool:
     return provider in config.LLM_THINKING_PROVIDERS
 
 
+def llm_chat_messages(
+    client: OpenAI,
+    messages: list[dict],
+    max_tokens: int,
+    tools: list[dict] | None = None,
+    tool_choice: Any = "auto",
+    thinking: bool = True,
+    max_retries: int = 3,
+    model: str | None = None,
+    provider: str | None = None,
+    thinking_mode: str | None = None,
+    require_tool_call: bool = True,
+):
+    """Chat completion over an arbitrary message list.
+
+    This is the multi-turn form. ``llm_chat`` builds a fixed [system, user] pair and
+    delegates here; a tool loop needs to append assistant/tool turns instead, which is why
+    it cannot go through ``llm_chat``.
+
+    ``require_tool_call=False`` is the other reason this exists: when tools are supplied,
+    ``llm_chat`` treats a text-only reply as an error and retries, then raises. That is
+    right for one-shot structured output but wrong inside a loop, where the model
+    answering in prose is the normal way to finish.
+    """
+    model = model or config.LLM_MODEL
+    provider = (provider or config.LLM_PROVIDER).strip().lower()
+    thinking_mode = (thinking_mode or config.LLM_THINKING).strip().lower()
+
+    kwargs: dict[str, Any] = dict(model=model, max_tokens=max_tokens, messages=messages)
+    if tools is not None:
+        kwargs["tools"] = tools
+        kwargs["tool_choice"] = tool_choice
+    if _thinking_requested(thinking, provider, thinking_mode):
+        _apply_thinking(kwargs, provider)
+
+    response = None
+    for attempt in range(1, max_retries + 1):
+        response = client.chat.completions.create(**kwargs)
+        if tools is None or not require_tool_call:
+            return response
+        if response.choices[0].message.tool_calls:
+            return response
+        logger.warning(
+            "Model returned no tool call (attempt %d/%d). Content: %s",
+            attempt, max_retries,
+            (response.choices[0].message.content or "")[:200],
+        )
+        if attempt < max_retries:
+            time.sleep(2 ** attempt)
+
+    raise ValueError(
+        f"Model did not return a tool call after {max_retries} attempts. "
+        f"Last content: {(response.choices[0].message.content or '')[:300]}"
+    )
+
+
 def llm_chat(
     client: OpenAI,
     system: str,
@@ -299,42 +355,21 @@ def llm_chat(
                       (default config.LLM_PROVIDER).
         thinking_mode: "auto"/"on"/"off" (default config.LLM_THINKING).
     """
-    model = model or config.LLM_MODEL
-    provider = (provider or config.LLM_PROVIDER).strip().lower()
-    thinking_mode = (thinking_mode or config.LLM_THINKING).strip().lower()
-
-    kwargs: dict[str, Any] = dict(
-        model=model,
-        max_tokens=max_tokens,
+    return llm_chat_messages(
+        client,
         messages=[
             {"role": "system", "content": system},
             {"role": "user", "content": user},
         ],
-    )
-    if tools is not None:
-        kwargs["tools"] = tools
-        kwargs["tool_choice"] = tool_choice
-    if _thinking_requested(thinking, provider, thinking_mode):
-        _apply_thinking(kwargs, provider)
-
-    for attempt in range(1, max_retries + 1):
-        response = client.chat.completions.create(**kwargs)
-        if tools is None:
-            return response
-        tool_calls = response.choices[0].message.tool_calls
-        if tool_calls:
-            return response
-        logger.warning(
-            "Model returned no tool call (attempt %d/%d). Content: %s",
-            attempt, max_retries,
-            (response.choices[0].message.content or "")[:200],
-        )
-        if attempt < max_retries:
-            time.sleep(2 ** attempt)
-
-    raise ValueError(
-        f"Model did not return a tool call after {max_retries} attempts. "
-        f"Last content: {(response.choices[0].message.content or '')[:300]}"
+        max_tokens=max_tokens,
+        tools=tools,
+        tool_choice=tool_choice,
+        thinking=thinking,
+        max_retries=max_retries,
+        model=model,
+        provider=provider,
+        thinking_mode=thinking_mode,
+        require_tool_call=True,
     )
 
 
@@ -420,6 +455,36 @@ class LLMVendor:
             model=self.model,
             provider=self.provider,
             thinking_mode=self.thinking,
+        )
+
+    def chat_messages(
+        self,
+        messages: list[dict],
+        max_tokens: int,
+        tools: list[dict] | None = None,
+        tool_choice: Any = "auto",
+        thinking: bool = False,
+        max_retries: int = 3,
+        require_tool_call: bool = False,
+    ):
+        """Multi-turn chat on this vendor — the form a tool loop needs.
+
+        Defaults differ from ``chat()`` on purpose: ``thinking=False`` because reasoning
+        tokens otherwise exhaust the budget before a tool call is emitted, and
+        ``require_tool_call=False`` because a text-only reply legitimately ends a loop.
+        """
+        return llm_chat_messages(
+            self.client,
+            messages=messages,
+            max_tokens=max_tokens,
+            tools=tools,
+            tool_choice=tool_choice,
+            thinking=thinking,
+            max_retries=max_retries,
+            model=self.model,
+            provider=self.provider,
+            thinking_mode=self.thinking,
+            require_tool_call=require_tool_call,
         )
 
     def describe(self) -> str:

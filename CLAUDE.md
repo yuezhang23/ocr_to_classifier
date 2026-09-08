@@ -132,22 +132,133 @@ Cross-cutting modules:
   instantiate Anthropic/OpenAI/Tavily clients. `deepseek_chat()` is the shared DeepSeek
   wrapper (DeepSeek uses the OpenAI-compatible SDK with `thinking` mode + retry).
   `get_tool_call()` extracts structured function-call results.
-- **`tools.py`** — centralized OpenAI-style function-calling tool schemas for every stage
-  (`QUERY_TOOL`, `RELEVANCE_TOOL`, `PLAN_TOOL`, `REVIEW_TOOL`, `SCORE_TOOL`) plus the
-  canonical `DIMENSIONS` list. Structured output on the DeepSeek/`LLMVendor` stages goes
-  through these schemas. (Note: `scorer.py` no longer uses `SCORE_TOOL` — it moved to the
-  Claude Agent SDK with its own MCP `submit_score` tool; `SCORE_TOOL` is still used by the
-  `review_scoring.py` eval script. `DIMENSIONS` remains the single source of truth for both
-  paths.)
+- **`tools/`** — the tool layer (was `tools.py`; now a package, all old import paths still
+  work). `tools/schemas.py` holds the original OpenAI-style function-calling *output*
+  schemas (`QUERY_TOOL`, `RELEVANCE_TOOL`, `PLAN_TOOL`, `REVIEW_TOOL`, `SCORE_TOOL`) plus
+  the canonical `DIMENSIONS` list. The rest of the package is the **tool registry** — see
+  "Tool registry (tool-RAG)" below. (Note: `scorer.py` no longer uses `SCORE_TOOL` — it
+  moved to the Claude Agent SDK with its own MCP `submit_score` tool; `SCORE_TOOL` is still
+  used by the `review_scoring.py` eval script. `DIMENSIONS` remains the single source of
+  truth for both paths.)
+- **`paper_model/`** — deterministic parsing of OCR markdown into a `ParsedPaper`
+  (sections with offsets, figures, tables, equations, algorithms, page index) plus the
+  normalization + offset-map machinery the quote tools match against. Pure Python, no LLM.
 - **`config.py`** — all tunables and keys. Note the worker knobs are tuned to API rate
   limits: `TAVILY_SEARCH_WORKERS`, `SUMMARY_WORKERS` (per-paper), `PIPELINE_WORKERS`
   (papers in parallel — each paper ≈17 DeepSeek calls, so keep small).
 
 ### Adding or changing a stage
-Add the tool schema to `tools.py`, write a thin stage module that takes a client from
-`PipelineClients` and returns plain JSON-serializable data, register a cache filename in
-`cache.py`'s `_STAGE_FILES`, and wire it into `run_pipeline` following the existing
+Add the tool schema to `tools/schemas.py`, write a thin stage module that takes a client
+from `PipelineClients` and returns plain JSON-serializable data, register a cache filename
+in `cache.py`'s `_STAGE_FILES`, and wire it into `run_pipeline` following the existing
 `exists()/load()/save()` pattern.
+
+### Adding a callable tool
+Different from a stage: a *tool* is something a model can invoke mid-reasoning. Add an
+`@toolrag(...)`-decorated function to the right `tools/impl/<cluster>.py`, giving it a JSON
+Schema `params`, `tags`, and (if it only matters to certain dimensions) `dimensions`. It is
+then automatically retrievable and renderable to both execution surfaces — no adapter or
+call-site changes. Tools take `(ctx, **kwargs)`, return a JSON-serializable dict, and must
+never raise; use `ok(...)` / `fail(...)` from `tools/spec.py`. To promote a declared-only
+tool, change `declare_stub(...)` to `@toolrag(...)` and write the body.
+
+## Tool registry (tool-RAG)
+
+`tools/` is a registry of **callable tools** a model can invoke mid-reasoning, distinct from
+the `submit_*` *output schemas* that merely force a structured reply. One `ToolDef` is
+declared per tool and rendered to both execution surfaces — there is no second definition
+and no schema translation, because `claude_agent_sdk.create_sdk_mcp_server` passes a JSON
+Schema through verbatim and the same dict is what OpenAI function calling wants.
+
+```
+tools/
+  schemas.py   the original submit_* output schemas + DIMENSIONS (unchanged)
+  spec.py      ToolDef, ToolContext, @toolrag, declare_stub
+  registry.py  the catalog + deterministic tag-based select()
+  retrieval.py BM25 + tag routing (the "RAG" half); embeddings optional, off
+  adapters/    mcp.py (Claude Agent SDK)  |  openai_fc.py (dispatch + run_tool_loop)
+  impl/        one module per cluster; importing registers the tools
+```
+
+**Catalog:** 51 callable tools across 8 clusters, of which 18 are implemented
+(paper structure 9, quote verification 7, `bm25_search_paper`, `submit_score`) and 33 are
+declared with real signatures but raise `NotImplementedError`. Stubs are excluded from
+every agent binding by default, so that exception is unreachable at runtime; they exist so
+the catalog is honest and so landing one later is a one-line change. Inspect it with:
+
+```bash
+python -m review_pipeline.tools --list [--cluster quotes] [--json]
+python -m review_pipeline.tools --query "verify a quote"     # see what retrieval picks
+```
+
+**Retrieval** is hybrid and deterministic-first: `select()` hard-filters by cluster /
+dimension / stage / tags, then BM25 ranks the survivors by the task string. An embedding
+backend can be registered but is off unless `TOOLRAG_EMBEDDINGS=1`, so the default path
+adds no dependency and the fallback is BM25 rather than an error. `MAX_TOOLS_PER_AGENT = 8`
+is a hard cap — handing a model all 51 is precisely what this exists to avoid.
+
+**Ground-truth safety.** `metadata_300.json` holds the human reviews and accept/reject
+labels the pipeline is evaluated against, and it sits in the directory agents run with as
+cwd. Tools that read it are marked `leaks_ground_truth=True` and blocked at four
+independent layers: `ToolDef.__post_init__` refuses to construct a `benchmark` tool without
+the flag; `select()` drops flagged tools before ranking; `build_mcp_server` raises
+`LeakageError` unless the context came from `ToolContext.for_evaluation`; and
+`scorer._gate_tool` denies them at call time. Because `ToolContext.for_scoring` hard-sets
+`evaluation_mode=False` and does not accept it as a parameter, the scoring path *cannot*
+construct a context that unlocks one. Path-taking tools (`parse_pdf`) are `filesystem=True`
+and gated the same way. The pre-existing `.claude/hooks/block_openreview.py` hook is
+unchanged and still covers WebSearch/WebFetch.
+
+**Quote verification** is the reason the layer exists. OCR markdown does not match quotes
+literally — the dominant artifact is a space after a hyphen (`open- source`, 12k+
+occurrences across 40 papers), plus LaTeX-wrapped inline math — so `paper_model/normalize.py`
+normalizes both paper and quote through the *same* function while keeping an exact offset
+map back to the original. Every span returned is sliced from the original markdown.
+Verification needs two signals: similarity catches invention, and **contiguity catches
+stitching**, which similarity does not — a quote assembled from two passages 1245 chars
+apart still scored 0.62. `reject_unverified_evidence` applies both and is the tool an agent
+should run over its evidence before writing anything.
+
+Page numbers are exact, not interpolated: the OCR emits `<--- Page Split --->` per page, and
+`bisect_left(splits, offset)` equals the page baked into `images/<page>_<idx>.jpg` for
+3234/3234 placeholders across all 300 corpus papers. It is still the *OCR-emitted* page
+index (degenerate pages are skipped before the counter increments), which every result
+labels via `page_basis`.
+
+**Not derivable from this input, and deliberately never guessed:** printed equation numbers
+(9 of 4,979 carry `\tag{}`), venue (0 of 145 papers retain a banner), track, supplementary
+material, printed table numbers for ~30% of tables, and figure *content* (image bytes are
+stripped; `get_figure` always returns `image_available: false`).
+
+### Wiring (both opt-in, default off)
+
+- `SCORE_TOOL_RAG=1` gives each Stage-9b dimension agent a retrieved tool set on a second
+  MCP server (`mcp__paper__*`) plus an instruction to verify before quoting. Also
+  `SCORE_TOOL_TOPK` (5) and `SCORE_MAX_TURNS_TOOLS` (14, since `SCORE_MAX_TURNS=8` is too
+  tight once tools fire). Off by default because the Agent SDK re-bills accumulated context
+  every turn, so each tool result is paid for repeatedly — turn it on, read
+  `total_tool_calls` and `cost_usd` in `ai_costs.jsonl`, then decide.
+- `REVIEW_TOOL_RAG=1` runs Stage 9a as a tool loop ending on `submit_review`, instead of one
+  forced reply. Falls back to the single-shot path on any failure.
+
+`clients.llm_chat_messages()` is the multi-turn entry point `run_tool_loop` needs;
+`llm_chat()` is now a thin wrapper over it with unchanged behavior (including still raising
+when a forced tool call is absent). Loop defaults are `tool_choice="auto"` and
+`thinking=False`, because a forced tool_choice 400s on DeepSeek under thinking mode.
+
+### Tests
+
+```bash
+python -m unittest discover review_pipeline/tests
+```
+
+60 tests, no new dependencies. Corpus-wide tests skip when git-ignored `data/` is absent.
+The load-bearing ones: the offset-map round-trip property (every citation depends on it),
+the page invariant, `paper_prep` parity (guarantees `section_spans` cannot drift from the
+splitter the scorer's section selections are keyed on), the adversarial quote suite
+(verbatim / retyped / stitched / fabricated / elided / paraphrase), and contract tests
+applied to every tool by introspection — never raises, always JSON-serializable, never
+writes to disk.
 
 ## Caching — important
 

@@ -448,3 +448,5 @@ SECTION_IMPORTANCE_TOOL = {
 
 # ── Convenience list of all tools ────────────────────────────────────────────
 ALL_TOOLS = [QUERY_TOOL, RELEVANCE_TOOL, PLAN_TOOL, REVIEW_TOOL, SCORE_TOOL]
+# Public alias — the 0/1/2 reading-strategy rule text, re-exported by the package.
+SECTION_IMPORTANCE_RULE = _IMPORTANCE_RULE

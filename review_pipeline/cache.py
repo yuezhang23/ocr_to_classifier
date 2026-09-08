@@ -15,6 +15,11 @@ _STAGE_FILES = {
     "section_selections": "section_selections.json",
     "review": "review.md",
     "dimension_scores": "dimension_scores.json",
+    # Structural parse of the paper. Cached for PROVENANCE, not speed (the parse is ~30ms):
+    # it records exactly what structure an agent was shown when a review needs auditing.
+    "parsed_paper": "parsed_paper.json",
+    # Per-paper record of which tools each agent actually called.
+    "tool_traces": "tool_traces.json",
 }
 
 _TEXT_STAGES = {"ocr", "review"}

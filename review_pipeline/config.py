@@ -44,8 +44,7 @@ LLM_THINKING_PROVIDERS: set[str] = {
 }
 
 # Pipeline stages that issue OpenAI-compatible LLM calls. Each may target its
-# own vendor independently via LLM_<STAGE>_* env vars (PROVIDER / API_KEY /
-# BASE_URL / MODEL / THINKING); anything unset inherits the global LLM_* default
+# own vendor independently via LLM_<STAGE>_* env vars (PROVIDER / API_KEY / BASE_URL / MODEL / THINKING); anything unset inherits the global LLM_* default
 # above. Stage keys mirror the function-call stages (tools.py): e.g. set
 # LLM_REVIEW_MODEL / LLM_REVIEW_BASE_URL to run only the review stage elsewhere.
 LLM_STAGES: tuple[str, ...] = ("query", "relevance", "plan", "summary", "review", "score")
