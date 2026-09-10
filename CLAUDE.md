@@ -287,6 +287,49 @@ These compare pipeline output against real ICLR reviews and are run standalone, 
   `DimensionScores` shape as `scorer.py`. This is how human reviews become comparable to AI scores.
 - **`align_review_4_standard.py`** — parses the simulated 4-reviewer files in
   `out/review_4_standard/` and runs them through the same alignment.
+- **`baseline_alignment.py`** — corpus-level comparison of three external AI-review
+  baselines (`out/ai_scientist_reviews/`, `out/deepreview_reviews/`, `out/REva_reviews/`)
+  against each other and the ICLR ground truth: decisions, score calibration, per-dimension
+  rubric scores, topic coverage. Stdlib only, no API calls. → `out/baseline_alignment.{md,json}`.
+- **`argument_alignment.py`** — the same baselines plus this repo's own pipeline (read from
+  `out/deepseek_truncated_1prompt.json`, reported as `our_pipeline`) at *claim* granularity.
+  Each source's review text is split into **excerpts** (one bullet, or one sentence of a
+  Stage-9b dimension rationale); one DeepSeek call per paper turns the excerpts into
+  **claims** — a verdict about the paper plus the evidence from the paper backing it,
+  bearing on overall quality or significance. Excerpts asserting nothing of the kind are
+  returned in `non_claims` and counted, not dropped. Scored against the human claim set:
+  recall / precision / F1 (recall also weighted by how many ICLR reviewers asserted it),
+  conflicts, evidence grade, and the partition into unanimous / human-only / one-system-alone.
+  `unanimous` means **corroborated, not universal**: a human claim that any one system also
+  asserts on the same side counts as verified, and Table 2 breaks it down by how many of the
+  four backed it. Reuses `baseline_alignment.py`'s parsers.
+  Cache is `out/argument_cache/<pid>.json` — the excerpts sent, the claims returned and the
+  `non_claims`, keyed by the excerpt-set hash **plus `_PROMPT_VERSION`** (bump that constant
+  when the prompt or schema changes meaning, or stale clusters built to the old definition
+  keep being served). The client is built lazily, so a rebuild with everything cached makes
+  no API call at all and needs no key; `--report-only` enforces that and skips uncached
+  papers. Each paper's section also carries a topic mix by source and a 3-set Venn
+  (`out/claim_venn/<pid>.png`, each region naming its top topics,
+  drawn by `claim_venn.py` with Pillow — five sources cannot go in a Venn, so the three
+  external baselines merge into one set against Human and `our_pipeline`) plus the same
+  seven region counts as a table, since the palette's aqua slot warns on contrast and the
+  relief rule then requires a text view. One combined `out/claim_venn/all_papers.png`
+  puts every paper's Venn in a small-multiples grid, one row per real ICLR decision
+  (rejected / accepted), with the pooled per-region comparison beneath it.
+  `--no-charts` skips the images.
+  → `out/argument_alignment.{md,json}`.
+- **`claim_topics.py`** — the corpus-level companion: what the claims are *about*. Reads
+  `out/argument_alignment.json` (nothing re-clustered, **no LLM call, no API key**) and
+  reports per topic the corroboration rate, what each side holds alone, **stance divergence**
+  (the gap between the share of a topic's claims reviewers vs systems count in the paper's
+  favour — the usable conflict signal, since hard conflicts number only 11 corpus-wide), and
+  **focus shift** (a topic's share of human vs system claims). Also the pairwise system
+  comparison: a 2-set Venn per pair plus a Jaccard matrix, because no five-hue palette clears
+  the palette validator's all-pairs floors and no 4-set Venn is honest. Charts land in
+  `out/claim_topics/`. → `out/claim_topics.{md,json}`.
+  Note it passes `extra_body={"thinking": {"type": "disabled"}}`: on DeepSeek, `thinking=False`
+  alone only omits the *enable* flag and the server reasons anyway — with ~155 claims in the
+  prompt that burned the entire 16k completion budget on reasoning and returned no tool call.
 - **`compare_distributions.py`** — plots score distributions across deepReview / deepseek /
   human sources (`out/distribution_comparison.png`).
 - **`train_classifier.py`** — trains sklearn classifiers mapping the 7 dimension scores to

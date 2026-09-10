@@ -279,12 +279,18 @@ def llm_chat_messages(
     provider: str | None = None,
     thinking_mode: str | None = None,
     require_tool_call: bool = True,
+    extra_body: dict | None = None,
 ):
     """Chat completion over an arbitrary message list.
 
     This is the multi-turn form. ``llm_chat`` builds a fixed [system, user] pair and
     delegates here; a tool loop needs to append assistant/tool turns instead, which is why
     it cannot go through ``llm_chat``.
+
+    ``extra_body`` is merged in last, after the thinking params, so a caller can override
+    what the vendor would otherwise default to. On DeepSeek that is the only way to switch
+    reasoning off: passing ``thinking=False`` merely omits the enable flag, and the server
+    still reasons — pass ``extra_body={"thinking": {"type": "disabled"}}`` to actually stop it.
 
     ``require_tool_call=False`` is the other reason this exists: when tools are supplied,
     ``llm_chat`` treats a text-only reply as an error and retries, then raises. That is
@@ -301,6 +307,8 @@ def llm_chat_messages(
         kwargs["tool_choice"] = tool_choice
     if _thinking_requested(thinking, provider, thinking_mode):
         _apply_thinking(kwargs, provider)
+    if extra_body:
+        kwargs["extra_body"] = {**kwargs.get("extra_body", {}), **extra_body}
 
     response = None
     for attempt in range(1, max_retries + 1):
@@ -335,6 +343,7 @@ def llm_chat(
     model: str | None = None,
     provider: str | None = None,
     thinking_mode: str | None = None,
+    extra_body: dict | None = None,
 ):
     """Vendor-agnostic wrapper around client.chat.completions.create with retry.
 
@@ -354,6 +363,7 @@ def llm_chat(
         provider:     Override the vendor key used to shape reasoning params
                       (default config.LLM_PROVIDER).
         thinking_mode: "auto"/"on"/"off" (default config.LLM_THINKING).
+        extra_body: Vendor-specific body fields, merged last (see llm_chat_messages).
     """
     return llm_chat_messages(
         client,
@@ -370,6 +380,7 @@ def llm_chat(
         provider=provider,
         thinking_mode=thinking_mode,
         require_tool_call=True,
+        extra_body=extra_body,
     )
 
 
